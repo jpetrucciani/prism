@@ -2,61 +2,141 @@ name: CI
 
 on:
   push:
+    branches: [main]
+    tags: ['v*']
   pull_request:
 
 permissions:
   contents: read
 
+env:
+  CARGO_TERM_COLOR: always
+
 jobs:
   rust:
+    name: Rust (${{ matrix.os }})
     strategy:
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        os: [ubuntu-latest, macos-latest, windows-latest]
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v6.0.1
-      - uses: actions-rust-lang/setup-rust-toolchain@v1.15.2
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
-      - run: cargo fmt --check
-      - run: cargo clippy --all --benches --tests --examples --all-features -- -D warnings
-      - run: cargo test --all-features
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Check formatting
+        if: runner.os == 'Linux'
+        run: cargo fmt --all -- --check
+
+      - name: Clippy
+        run: cargo clippy --all --benches --tests --examples --all-features -- -D warnings
+
+      - name: Tests
+        run: cargo test --locked --all-features
 
   msrv:
+    name: MSRV (1.95)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v6.0.1
-      - uses: actions-rust-lang/setup-rust-toolchain@v1.15.2
-        with:
-          toolchain: "1.95"
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@1.95
+
+      - uses: Swatinem/rust-cache@v2
+
       - run: cargo check --locked --all-features --all-targets
 
-  release-smoke:
+  tla:
+    name: TLA+ Formal Verification (everystate)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v6.0.1
-      - uses: actions-rust-lang/setup-rust-toolchain@v1.15.2
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Run TLA+ specs & mutation-kill checks
+        run: ./scripts/verify-tla.sh
+
+  release-readiness:
+    name: Check Cargo.toml / CHANGELOG.md sync
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Validate CHANGELOG.md if Cargo.toml version is untagged
+        shell: bash
+        run: |
+          set -euo pipefail
+          VERSION="$(python3 -c '
+          import tomllib, pathlib
+          data = tomllib.loads(pathlib.Path("Cargo.toml").read_text(encoding="utf-8"))
+          print(data.get("workspace", {}).get("package", {}).get("version") or data["package"]["version"])
+          ')"
+          if git rev-parse -q --verify "refs/tags/v${VERSION}" >/dev/null; then
+            echo "Version ${VERSION} is already tagged; no release bump in this PR."
+            exit 0
+          fi
+          echo "Detected untagged Cargo.toml version ${VERSION}; verifying CHANGELOG.md..."
+          python3 - "${VERSION}" <<'PY'
+          import pathlib, re, sys
+          version = sys.argv[1]
+          text = pathlib.Path("CHANGELOG.md").read_text(encoding="utf-8")
+          m = re.search(rf"^## \[{re.escape(version)}\][^\n]*\n(.*?)(?=^## \[|\Z)", text, re.M | re.S)
+          if not m or not m.group(1).strip():
+              sys.exit(f"error: Cargo.toml bumped to {version}, but CHANGELOG.md lacks a non-empty '## [{version}]' section.")
+          print(f"Found valid CHANGELOG.md entry for {version}.")
+          PY
+
+  release-smoke:
+    name: Release smoke
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
       - run: cargo build --release --locked --all-features
       - run: python3 scripts/release_smoke.py --bin target/release/prism
 
   performance-smoke:
+    name: Performance smoke
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v6.0.1
-      - uses: actions-rust-lang/setup-rust-toolchain@v1.15.2
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
       - run: python3 scripts/perf_matrix.py --build --iterations 3 --warmups 1 --output target/perf-ci-smoke.md
-      - uses: actions/upload-artifact@v6
+      - uses: actions/upload-artifact@v4
         with:
           name: prism-perf-ci-smoke
           path: target/perf-ci-smoke.md
 
   static-linux:
+    name: Static Linux musl
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v6.0.1
-      - uses: actions-rust-lang/setup-rust-toolchain@v1.15.2
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
         with:
-          target: x86_64-unknown-linux-musl
+          targets: x86_64-unknown-linux-musl
+
+      - uses: Swatinem/rust-cache@v2
+
       - uses: mlugg/setup-zig@v2
         with:
           version: 0.15.2

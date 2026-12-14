@@ -102,10 +102,10 @@ Verb classes matter:
 
 Rendering flags apply after the verb:
 
-| Flag           | Effect                                                                            |
-| -------------- | --------------------------------------------------------------------------------- |
-| `--json`       | Render each output record as a JSON string literal.                               |
-| `--no-newline` | Drop only the final record terminator.                                            |
+| Flag           | Effect                                              |
+| -------------- | --------------------------------------------------- |
+| `--json`       | Render each output record as a JSON string literal. |
+| `--no-newline` | Drop only the final record terminator.              |
 
 ## Environment and config
 

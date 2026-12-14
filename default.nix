@@ -7,9 +7,9 @@
     { overlays = [ rustOverlay ]; }
 , rustOverlay ? import
     (fetchTarball {
-      name = "oxalica-2026-05-28";
-      url = "https://github.com/oxalica/rust-overlay/archive/02f536e36eaee387594ce2a02d90ff678d056e0f.tar.gz";
-      sha256 = "05hsspb54cmmljl0i0456gfda4w0wsa03f498bjjv1xbj28iw4lj";
+      name = "oxalica-2026-12-13";
+      url = "https://github.com/oxalica/rust-overlay/archive/620b6d10bec8609fc1978eeab96076a56cbf8221.tar.gz";
+      sha256 = "165aa6iaxdbq7hsccpmlh52wwcbl2l65c7mn79znkbrgbzhs2h6m";
     })
 }:
 let

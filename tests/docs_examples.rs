@@ -22,6 +22,9 @@ fn executable_docs_examples_match_output() {
     for example in examples {
         let mut child = Command::new(bin())
             .args(&example.args)
+            .env("XDG_CONFIG_HOME", "/nonexistent-prism-test-config")
+            .env_remove("PRISM_TZ")
+            .env_remove("TZ")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())

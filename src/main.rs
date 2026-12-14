@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::env;
 use std::ffi::OsString;
@@ -7,6 +9,7 @@ use std::io::{self, BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process;
 use std::str::FromStr;
+use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use base64::engine::general_purpose::{STANDARD as B64, URL_SAFE as B64_URL, URL_SAFE_NO_PAD};
@@ -280,6 +283,7 @@ struct DtArgs {
     #[arg(long)]
     now: Option<String>,
     /// Offset to apply after anchoring, for example +1d, -2h, or +1mo.
+    #[arg(allow_hyphen_values = true)]
     offset: Option<String>,
 }
 
@@ -357,6 +361,7 @@ struct RandArgs {
 )]
 struct SeqArgs {
     /// Inclusive range, for example 1..5, 5..1, or a..z.
+    #[arg(allow_hyphen_values = true)]
     range: String,
     /// Zero-pad generated numbers to WIDTH.
     #[arg(long)]
@@ -556,6 +561,7 @@ struct ReplaceArgs {
 )]
 struct FieldArgs {
     /// Field selection, for example 2, -1, 2..4, 2.., ..3, or 2,4.
+    #[arg(allow_hyphen_values = true)]
     spec: String,
     /// Literal delimiter. Defaults to runs of whitespace.
     #[arg(short = 'd', long = "delimiter")]
@@ -579,6 +585,7 @@ struct FieldArgs {
 )]
 struct SliceArgs {
     /// Slice spec, for example 0, -1, 1..4, 1.., or ..5.
+    #[arg(allow_hyphen_values = true)]
     spec: String,
     /// Slice by bytes. Ranges must land on valid UTF-8 boundaries.
     #[arg(long)]
@@ -770,7 +777,7 @@ struct RunArgs {
     /// Alias name to run.
     alias: String,
     /// Positional arguments injected into the alias first stage.
-    #[arg(trailing_var_arg = true)]
+    #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
     args: Vec<String>,
 }
 
@@ -815,6 +822,38 @@ fn main() {
     process::exit(code);
 }
 
+const MAX_CHAIN_DEPTH: usize = 32;
+
+const BUILTIN_SUBCOMMANDS: &[&str] = &[
+    "help",
+    "version",
+    "dt",
+    "rand",
+    "seq",
+    "repeat",
+    "pad",
+    "case",
+    "slug",
+    "trim",
+    "squeeze",
+    "wrap",
+    "indent",
+    "dedent",
+    "replace",
+    "field",
+    "slice",
+    "lines",
+    "enc",
+    "hash",
+    "tpl",
+    "quote",
+    "do",
+    "alias",
+    "run",
+    "x",
+    "completions",
+];
+
 fn run() -> Result<()> {
     let cli = match parse_cli() {
         Ok(cli) => cli,
@@ -831,10 +870,14 @@ fn run() -> Result<()> {
     } else {
         apply_config_defaults(cli.global)?
     };
+    if let Some(mode) = &global.file_mode {
+        parse_file_mode(mode)?;
+    }
     if stream_output_fast_path(&cli.command, &global)? {
         return Ok(());
     }
-    match execute_command(&cli.command, &global, None, false) {
+    let mut alias_stack = Vec::new();
+    match execute_command(&cli.command, &global, None, false, &mut alias_stack, 0) {
         Ok(data) => write_output(data, &global),
         Err(mut err) => {
             if global.output.is_none() {
@@ -904,14 +947,40 @@ fn apply_bool_default(target: &mut bool, config: &Config, key: &str) {
     }
 }
 
+fn find_subcommand_index(args: &[OsString]) -> Option<usize> {
+    let mut idx = 1;
+    while idx < args.len() {
+        let token = args[idx].to_str()?;
+        if token == "--" {
+            return None;
+        }
+        if !token.starts_with('-') {
+            return Some(idx);
+        }
+        // Skip values consumed by global options that take an argument.
+        if matches!(
+            token,
+            "-i" | "--in" | "-o" | "--out" | "-n" | "--count" | "-s" | "--seed" | "--file-mode"
+        ) {
+            idx += 2;
+        } else {
+            idx += 1;
+        }
+    }
+    None
+}
+
 fn parse_cli() -> Result<Cli> {
     let mut args: Vec<OsString> = env::args_os().collect();
-    if let Some(first) = args.get(1).and_then(|arg| arg.to_str()).map(str::to_string) {
-        if !first.starts_with('-') && !is_builtin(&first) {
-            if let Ok(config) = load_config() {
-                if config.alias.options.expand_bare && config.alias.entries.contains_key(&first) {
-                    args[1] = OsString::from("run");
-                    args.insert(2, OsString::from(first));
+    if let Some(sub_idx) = find_subcommand_index(&args) {
+        if let Some(first) = args[sub_idx].to_str().map(str::to_string) {
+            if !is_builtin(&first) {
+                if let Ok(config) = load_config() {
+                    if config.alias.options.expand_bare && config.alias.entries.contains_key(&first)
+                    {
+                        args[sub_idx] = OsString::from("run");
+                        args.insert(sub_idx + 1, OsString::from(first));
+                    }
                 }
             }
         }
@@ -921,10 +990,7 @@ fn parse_cli() -> Result<Cli> {
 }
 
 fn is_builtin(value: &str) -> bool {
-    value == "help"
-        || Cli::command()
-            .get_subcommands()
-            .any(|command| command.get_name() == value)
+    BUILTIN_SUBCOMMANDS.contains(&value)
 }
 
 fn execute_command(
@@ -932,6 +998,8 @@ fn execute_command(
     global: &Global,
     input: Option<Data>,
     in_chain: bool,
+    alias_stack: &mut Vec<String>,
+    chain_depth: usize,
 ) -> Result<Data> {
     match command {
         Command::Version => Ok(Data::Records(vec![version_info()])),
@@ -951,9 +1019,9 @@ fn execute_command(
             Ok(trim_record(record, args))
         }),
         Command::Squeeze(args) => {
-            let repeated_char = compile_squeeze_regex(args)?;
+            validate_squeeze_args(args)?;
             map_records(global, input, args.value.as_deref(), |record| {
-                Ok(squeeze_record(record, args, repeated_char.as_ref()))
+                Ok(squeeze_record(record, args))
             })
         }
         Command::Wrap(args) => {
@@ -994,7 +1062,7 @@ fn execute_command(
             let selections = parse_field_spec(&args.spec)?;
             let osep = decode_escapes(&args.osep);
             let delimiter_regex = compile_field_delimiter_regex(args)?;
-            let args = &decode_field_delimiter(args);
+            let args = &decode_field_delimiter(args)?;
             map_records(global, input, args.value.as_deref(), |record| {
                 field_record(record, args, &selections, &osep, delimiter_regex.as_ref())
             })
@@ -1019,7 +1087,9 @@ fn execute_command(
             let text = whole_text(global, input, args.value.as_deref())?;
             Ok(Data::Records(vec![quote_value(&text, args.kind)?]))
         }
-        Command::Do(args) => execute_chain(&args.chain, global, input),
+        Command::Do(args) => {
+            execute_chain(&args.chain, global, input, &[], alias_stack, chain_depth)
+        }
         Command::Alias(args) => {
             if in_chain {
                 return Err(PrismError::usage(
@@ -1028,7 +1098,9 @@ fn execute_command(
             }
             Ok(Data::Records(vec![command_alias(args)?]))
         }
-        Command::Run(args) | Command::X(args) => execute_alias(args, global, input),
+        Command::Run(args) | Command::X(args) => {
+            execute_alias(args, global, input, alias_stack, chain_depth)
+        }
     }
 }
 
@@ -1206,10 +1278,7 @@ enum RecordTransform {
         unicode: bool,
     },
     Trim(TrimArgs),
-    Squeeze {
-        args: SqueezeArgs,
-        repeated_char: Option<Regex>,
-    },
+    Squeeze(SqueezeArgs),
     ReplaceLiteral(ReplaceArgs),
     ReplaceRegex {
         args: ReplaceArgs,
@@ -1236,10 +1305,7 @@ impl RecordTransform {
             Self::Case(mode) => Ok(convert_case(record, *mode)),
             Self::Slug { sep, max, unicode } => Ok(slugify(record, sep, *max, *unicode)),
             Self::Trim(args) => Ok(trim_record(record, args)),
-            Self::Squeeze {
-                args,
-                repeated_char,
-            } => Ok(squeeze_record(record, args, repeated_char.as_ref())),
+            Self::Squeeze(args) => Ok(squeeze_record(record, args)),
             Self::ReplaceLiteral(args) => Ok(replace_literal_record(record, args)),
             Self::ReplaceRegex { args, regex } => Ok(replace_regex_record(record, args, regex)),
             Self::Field {
@@ -1275,11 +1341,8 @@ fn record_transform(command: &Command) -> Result<Option<RecordTransform>> {
             Ok(Some(RecordTransform::Trim(args.clone())))
         }
         Command::Squeeze(args) if args.value.is_none() => {
-            let repeated_char = compile_squeeze_regex(args)?;
-            Ok(Some(RecordTransform::Squeeze {
-                args: args.clone(),
-                repeated_char,
-            }))
+            validate_squeeze_args(args)?;
+            Ok(Some(RecordTransform::Squeeze(args.clone())))
         }
         Command::Replace(args) if args.value.is_none() => {
             if args.regex {
@@ -1298,7 +1361,7 @@ fn record_transform(command: &Command) -> Result<Option<RecordTransform>> {
             let osep = decode_escapes(&args.osep);
             let delimiter_regex = compile_field_delimiter_regex(args)?;
             Ok(Some(RecordTransform::Field {
-                args: decode_field_delimiter(args),
+                args: decode_field_delimiter(args)?,
                 selections,
                 osep,
                 delimiter_regex,
@@ -1415,11 +1478,21 @@ fn render_data(data: Data, global: &Global) -> Result<Vec<u8>> {
     }
 }
 
+static TMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+fn parse_file_mode(mode: &str) -> Result<u32> {
+    u32::from_str_radix(mode, 8)
+        .map_err(|err| PrismError::usage(format!("invalid --file-mode: {err}")))
+}
+
 fn write_file(path: &Path, bytes: &[u8], global: &Global) -> Result<()> {
     ensure_output_parent(path, global)?;
 
     if global.append {
         let mut file = OpenOptions::new().create(true).append(true).open(path)?;
+        if global.file_mode.is_some() {
+            apply_mode(path, path, global)?;
+        }
         file.write_all(bytes)?;
         file.flush()?;
         return Ok(());
@@ -1446,6 +1519,26 @@ fn ensure_output_parent(path: &Path, global: &Global) -> Result<()> {
     Ok(())
 }
 
+fn create_unique_tmp_file(parent: &Path, file_name: &str) -> Result<(PathBuf, File)> {
+    let pid = process::id();
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    for _ in 0..64 {
+        let seq = TMP_FILE_COUNTER.fetch_add(1, AtomicOrdering::Relaxed);
+        let tmp = parent.join(format!(".{file_name}.tmp-{pid}-{nanos}-{seq}"));
+        match OpenOptions::new().write(true).create_new(true).open(&tmp) {
+            Ok(file) => return Ok((tmp, file)),
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(PrismError::from(err)),
+        }
+    }
+    Err(PrismError::runtime(
+        "could not create unique temporary file",
+    ))
+}
+
 fn write_atomic_file<F>(path: &Path, global: &Global, mut write: F) -> Result<()>
 where
     F: FnMut(&mut io::BufWriter<File>) -> Result<()>,
@@ -1459,9 +1552,8 @@ where
         .file_name()
         .and_then(|name| name.to_str())
         .ok_or_else(|| PrismError::runtime("output path has no valid file name"))?;
-    let tmp = parent.join(format!(".{file_name}.tmp-{}", process::id()));
+    let (tmp, file) = create_unique_tmp_file(parent, file_name)?;
     let write_result = (|| -> Result<()> {
-        let file = File::create(&tmp)?;
         let mut file = io::BufWriter::new(file);
         write(&mut file)?;
         file.flush()?;
@@ -1480,8 +1572,7 @@ where
 fn apply_mode(existing: &Path, tmp: &Path, global: &Global) -> Result<()> {
     use std::os::unix::fs::PermissionsExt;
     let mode = if let Some(mode) = &global.file_mode {
-        u32::from_str_radix(mode, 8)
-            .map_err(|err| PrismError::usage(format!("invalid --file-mode: {err}")))?
+        parse_file_mode(mode)?
     } else if existing.exists() {
         fs::metadata(existing)?.permissions().mode() & 0o7777
     } else {
@@ -1498,43 +1589,99 @@ fn apply_mode(_existing: &Path, _tmp: &Path, _global: &Global) -> Result<()> {
     Ok(())
 }
 
+#[derive(Clone, Copy)]
+enum DtZone {
+    Utc,
+    Iana(Tz),
+    Local,
+    Fixed(chrono::FixedOffset),
+}
+
+#[derive(Clone, Copy)]
+struct ZonedDateTime {
+    dt: DateTime<chrono::FixedOffset>,
+    zone: DtZone,
+}
+
+impl ZonedDateTime {
+    fn from_utc(utc: DateTime<Utc>, zone: DtZone) -> Self {
+        let dt = match zone {
+            DtZone::Utc => utc.fixed_offset(),
+            DtZone::Iana(tz) => utc.with_timezone(&tz).fixed_offset(),
+            DtZone::Local => utc.with_timezone(&Local).fixed_offset(),
+            DtZone::Fixed(offset) => utc.with_timezone(&offset),
+        };
+        Self { dt, zone }
+    }
+
+    fn from_naive(naive: NaiveDateTime, zone: DtZone) -> Result<Self> {
+        let dt = match zone {
+            DtZone::Utc => Utc.from_utc_datetime(&naive).fixed_offset(),
+            DtZone::Iana(tz) => match tz.from_local_datetime(&naive) {
+                chrono::LocalResult::Single(dt) => dt.fixed_offset(),
+                chrono::LocalResult::Ambiguous(earlier, _) => earlier.fixed_offset(),
+                chrono::LocalResult::None => {
+                    let shifted = naive + Duration::hours(1);
+                    tz.from_local_datetime(&shifted)
+                        .single()
+                        .map(|dt| dt.fixed_offset())
+                        .ok_or_else(|| PrismError::runtime("invalid local time"))?
+                }
+            },
+            DtZone::Local => match Local.from_local_datetime(&naive) {
+                chrono::LocalResult::Single(dt) => dt.fixed_offset(),
+                chrono::LocalResult::Ambiguous(earlier, _) => earlier.fixed_offset(),
+                chrono::LocalResult::None => Local.from_utc_datetime(&naive).fixed_offset(),
+            },
+            DtZone::Fixed(offset) => offset
+                .from_local_datetime(&naive)
+                .single()
+                .ok_or_else(|| PrismError::runtime("invalid local time"))?,
+        };
+        Ok(Self { dt, zone })
+    }
+}
+
 fn command_dt(args: &DtArgs, global: &Global) -> Result<Vec<String>> {
     let count = global.count.unwrap_or(1);
     let mut out = Vec::with_capacity(count);
     for _ in 0..count {
-        let dt = base_datetime(args)?;
+        let zdt = base_datetime(args)?;
         let shifted = if let Some(offset) = &args.offset {
-            apply_offset(dt, offset)?
+            apply_offset_zoned(zdt, offset)?
         } else {
-            dt
+            zdt
         };
-        out.push(format_datetime(shifted, args)?);
+        out.push(format_datetime(shifted.dt, args)?);
     }
     Ok(out)
 }
 
-fn base_datetime(args: &DtArgs) -> Result<DateTime<chrono::FixedOffset>> {
+fn resolve_target_zone(args: &DtArgs) -> Result<DtZone> {
+    if args.utc {
+        return Ok(DtZone::Utc);
+    }
+    if let Some(tz) = configured_timezone(args)? {
+        return Ok(DtZone::Iana(tz));
+    }
+    Ok(DtZone::Local)
+}
+
+fn base_datetime(args: &DtArgs) -> Result<ZonedDateTime> {
     if let Some(from_ts) = args.from_ts {
         let utc = Utc
             .timestamp_opt(from_ts, 0)
             .single()
             .ok_or_else(|| PrismError::runtime("invalid --from timestamp"))?;
-        return convert_timezone(utc, args);
+        return Ok(ZonedDateTime::from_utc(utc, resolve_target_zone(args)?));
     }
     if let Some(at) = args.at.as_ref().or(args.now.as_ref()) {
         return parse_datetime(at, args);
     }
-    convert_timezone(Utc::now(), args)
-}
-
-fn convert_timezone(utc: DateTime<Utc>, args: &DtArgs) -> Result<DateTime<chrono::FixedOffset>> {
-    if args.utc {
-        return Ok(utc.fixed_offset());
-    }
-    if let Some(tz) = configured_timezone(args)? {
-        return Ok(utc.with_timezone(&tz).fixed_offset());
-    }
-    Ok(utc.with_timezone(&Local).fixed_offset())
+    Ok(ZonedDateTime::from_utc(
+        Utc::now(),
+        resolve_target_zone(args)?,
+    ))
 }
 
 fn configured_timezone(args: &DtArgs) -> Result<Option<Tz>> {
@@ -1561,64 +1708,57 @@ fn env_timezone(name: &str) -> Option<(String, String)> {
     Some((name.to_string(), value.to_string()))
 }
 
-fn parse_datetime(value: &str, args: &DtArgs) -> Result<DateTime<chrono::FixedOffset>> {
+fn parse_datetime(value: &str, args: &DtArgs) -> Result<ZonedDateTime> {
     if let Ok(dt) = DateTime::parse_from_rfc3339(value) {
         if args.utc {
-            return Ok(dt.with_timezone(&Utc).fixed_offset());
+            return Ok(ZonedDateTime::from_utc(dt.with_timezone(&Utc), DtZone::Utc));
         }
         if let Some(tz) = configured_timezone(args)? {
-            return Ok(dt.with_timezone(&tz).fixed_offset());
+            return Ok(ZonedDateTime::from_utc(
+                dt.with_timezone(&Utc),
+                DtZone::Iana(tz),
+            ));
         }
-        return Ok(dt);
+        return Ok(ZonedDateTime {
+            zone: DtZone::Fixed(*dt.offset()),
+            dt,
+        });
     }
     if let Ok(date) = NaiveDate::parse_from_str(value, "%Y-%m-%d") {
         let naive = date
             .and_hms_opt(0, 0, 0)
             .ok_or_else(|| PrismError::runtime("invalid date anchor"))?;
-        return localize_naive(naive, args);
+        return ZonedDateTime::from_naive(naive, resolve_target_zone(args)?);
     }
     if let Ok(naive) = NaiveDateTime::parse_from_str(value, "%Y-%m-%dT%H:%M:%S") {
-        return localize_naive(naive, args);
+        return ZonedDateTime::from_naive(naive, resolve_target_zone(args)?);
     }
     Err(PrismError::runtime(format!(
         "could not parse datetime: {value}"
     )))
 }
 
-fn localize_naive(naive: NaiveDateTime, args: &DtArgs) -> Result<DateTime<chrono::FixedOffset>> {
-    if args.utc {
-        return Ok(Utc.from_utc_datetime(&naive).fixed_offset());
-    }
-    if let Some(tz) = configured_timezone(args)? {
-        return match tz.from_local_datetime(&naive) {
-            chrono::LocalResult::Single(dt) => Ok(dt.fixed_offset()),
-            chrono::LocalResult::Ambiguous(earlier, _) => Ok(earlier.fixed_offset()),
-            chrono::LocalResult::None => {
-                let shifted = naive + Duration::hours(1);
-                tz.from_local_datetime(&shifted)
-                    .single()
-                    .map(|dt| dt.fixed_offset())
-                    .ok_or_else(|| PrismError::runtime("invalid local time"))
-            }
-        };
-    }
-    match Local.from_local_datetime(&naive) {
-        chrono::LocalResult::Single(dt) => Ok(dt.fixed_offset()),
-        chrono::LocalResult::Ambiguous(earlier, _) => Ok(earlier.fixed_offset()),
-        chrono::LocalResult::None => Ok(Local.from_utc_datetime(&naive).fixed_offset()),
-    }
-}
-
 fn apply_offset(
-    mut dt: DateTime<chrono::FixedOffset>,
+    dt: DateTime<chrono::FixedOffset>,
     offset: &str,
 ) -> Result<DateTime<chrono::FixedOffset>> {
+    let zdt = ZonedDateTime {
+        zone: DtZone::Fixed(*dt.offset()),
+        dt,
+    };
+    Ok(apply_offset_zoned(zdt, offset)?.dt)
+}
+
+fn apply_offset_zoned(mut zdt: ZonedDateTime, offset: &str) -> Result<ZonedDateTime> {
     let bytes = offset.as_bytes();
     let sign = match bytes.first().copied() {
         Some(b'+') => 1,
         Some(b'-') => -1,
         _ => return Err(PrismError::usage("offset must start with + or -")),
     };
+    if bytes.len() <= 1 {
+        return Err(PrismError::usage("offset component missing number"));
+    }
     let mut index = 1;
     while index < bytes.len() {
         let start = index;
@@ -1638,14 +1778,17 @@ fn apply_offset(
         let unit = &offset[unit_start..index];
         let amount = number * sign;
         let out_of_range = || PrismError::runtime(format!("offset {offset} is out of range"));
-        let shift = |delta: Option<Duration>| {
-            delta
-                .and_then(|delta| dt.checked_add_signed(delta))
-                .ok_or_else(out_of_range)
+        let shift = |delta: Option<Duration>| -> Result<ZonedDateTime> {
+            let utc = zdt
+                .dt
+                .with_timezone(&Utc)
+                .checked_add_signed(delta.ok_or_else(out_of_range)?)
+                .ok_or_else(out_of_range)?;
+            Ok(ZonedDateTime::from_utc(utc, zdt.zone))
         };
-        dt = match unit {
-            "y" => add_months(dt, amount.checked_mul(12).ok_or_else(out_of_range)?)?,
-            "mo" => add_months(dt, amount)?,
+        zdt = match unit {
+            "y" => add_months(zdt, amount.checked_mul(12).ok_or_else(out_of_range)?)?,
+            "mo" => add_months(zdt, amount)?,
             "w" => shift(Duration::try_weeks(i64::from(amount)))?,
             "d" => shift(Duration::try_days(i64::from(amount)))?,
             "h" => shift(Duration::try_hours(i64::from(amount)))?,
@@ -1654,14 +1797,11 @@ fn apply_offset(
             _ => return Err(PrismError::usage(format!("invalid offset unit: {unit}"))),
         };
     }
-    Ok(dt)
+    Ok(zdt)
 }
 
-fn add_months(
-    dt: DateTime<chrono::FixedOffset>,
-    months: i32,
-) -> Result<DateTime<chrono::FixedOffset>> {
-    let naive = dt.naive_local();
+fn add_months(zdt: ZonedDateTime, months: i32) -> Result<ZonedDateTime> {
+    let naive = zdt.dt.naive_local();
     let total = (naive.year() * 12 + i32::from(naive.month() as u16) - 1)
         .checked_add(months)
         .ok_or_else(|| PrismError::runtime("month arithmetic is out of range"))?;
@@ -1671,10 +1811,7 @@ fn add_months(
     let date = NaiveDate::from_ymd_opt(year, month, day)
         .ok_or_else(|| PrismError::runtime("month arithmetic produced invalid date"))?;
     let shifted = date.and_time(naive.time());
-    dt.timezone()
-        .from_local_datetime(&shifted)
-        .single()
-        .ok_or_else(|| PrismError::runtime("month arithmetic produced invalid local time"))
+    ZonedDateTime::from_naive(shifted, zdt.zone)
 }
 
 fn last_day_of_month(year: i32, month: u32) -> Result<u32> {
@@ -1780,6 +1917,9 @@ fn rand_text(args: &RandArgs, global: &Global, rng: &mut ChaCha20Rng) -> Result<
         return Ok(random_from_charset(rng, &chars, len));
     }
     if let Some(charset) = &args.charset {
+        if charset.is_empty() {
+            return Err(PrismError::usage("--charset cannot be empty"));
+        }
         let len = args
             .len
             .ok_or_else(|| PrismError::usage("--charset requires --len"))?;
@@ -1941,23 +2081,44 @@ fn format_seq_number(value: i64, args: &SeqArgs) -> String {
 }
 
 fn apply_percent_d(fmt: &str, value: i64) -> String {
-    if let Some(pos) = fmt.find('%') {
-        if let Some(end) = fmt[pos + 1..].find('d') {
-            let spec = &fmt[pos + 1..pos + 1 + end];
-            let width = spec.trim_start_matches('0').parse::<usize>().ok();
-            let formatted = if spec.starts_with('0') {
-                width.map_or_else(|| value.to_string(), |w| format!("{value:0w$}"))
+    let bytes = fmt.as_bytes();
+    let mut out = String::with_capacity(fmt.len() + 8);
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if bytes.get(i + 1) == Some(&b'%') {
+                out.push('%');
+                i += 2;
+                continue;
+            }
+            let mut j = i + 1;
+            let zero_pad = if bytes.get(j) == Some(&b'0') {
+                j += 1;
+                true
             } else {
-                width.map_or_else(|| value.to_string(), |w| format!("{value:w$}"))
+                false
             };
-            let mut out = String::new();
-            out.push_str(&fmt[..pos]);
-            out.push_str(&formatted);
-            out.push_str(&fmt[pos + end + 2..]);
-            return out;
+            let digits_start = j;
+            while j < bytes.len() && bytes[j].is_ascii_digit() {
+                j += 1;
+            }
+            if bytes.get(j) == Some(&b'd') {
+                let width = fmt[digits_start..j].parse::<usize>().ok();
+                let formatted = match (zero_pad, width) {
+                    (true, Some(w)) => format!("{value:0w$}"),
+                    (false, Some(w)) => format!("{value:w$}"),
+                    _ => value.to_string(),
+                };
+                out.push_str(&formatted);
+                i = j + 1;
+                continue;
+            }
         }
+        let ch = fmt[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
     }
-    fmt.replace("%d", &value.to_string())
+    out
 }
 
 fn alpha_seq(start: &str, end: &str) -> Result<Vec<String>> {
@@ -1978,6 +2139,11 @@ fn alpha_seq(start: &str, end: &str) -> Result<Vec<String>> {
 }
 
 fn alpha_to_num(value: &str) -> Result<i64> {
+    if value.is_empty() {
+        return Err(PrismError::usage(
+            "alphabetic sequence endpoint cannot be empty",
+        ));
+    }
     let mut out = 0_i64;
     for ch in value.chars() {
         if !ch.is_ascii_lowercase() {
@@ -1985,7 +2151,10 @@ fn alpha_to_num(value: &str) -> Result<i64> {
                 "alphabetic sequences use lowercase ASCII letters",
             ));
         }
-        out = out * 26 + i64::from(ch as u8 - b'a');
+        out = out
+            .checked_mul(26)
+            .and_then(|v| v.checked_add(i64::from(ch as u8 - b'a')))
+            .ok_or_else(|| PrismError::usage("alphabetic sequence endpoint is too large"))?;
     }
     Ok(out)
 }
@@ -2199,32 +2368,40 @@ fn capitalize(value: &str) -> String {
 }
 
 fn slugify(value: &str, sep: &str, max: Option<usize>, keep_unicode: bool) -> String {
+    if max == Some(0) {
+        return String::new();
+    }
     if !keep_unicode && value.is_ascii() && max.is_none() {
         return slugify_ascii(value, sep);
     }
+    let sep_chars = sep.chars().count();
     let mut out = String::new();
+    let mut out_chars = 0;
     let mut pending_sep = false;
-    for ch in value.nfkd().filter(|ch| !is_combining_mark(*ch)) {
-        let lower = ch.to_lowercase().collect::<String>();
-        for lower_ch in lower.chars() {
+    'outer: for ch in value.nfkd().filter(|ch| !is_combining_mark(*ch)) {
+        for lower_ch in ch.to_lowercase() {
             let keep = lower_ch.is_ascii_lowercase()
                 || lower_ch.is_ascii_digit()
                 || (keep_unicode && lower_ch.is_alphabetic());
             if keep {
-                if pending_sep && !out.is_empty() {
+                let need_sep = pending_sep && !out.is_empty();
+                let added = 1 + if need_sep { sep_chars } else { 0 };
+                if max.is_some_and(|limit| out_chars + added > limit) {
+                    break 'outer;
+                }
+                if need_sep {
                     out.push_str(sep);
+                    out_chars += sep_chars;
                 }
                 out.push(lower_ch);
+                out_chars += 1;
                 pending_sep = false;
             } else if !out.is_empty() {
                 pending_sep = true;
             }
-            if max.is_some_and(|limit| out.chars().count() >= limit) {
-                return out.trim_matches(|c| sep.contains(c)).to_string();
-            }
         }
     }
-    out.trim_matches(|c| sep.contains(c)).to_string()
+    out
 }
 
 fn slugify_ascii(value: &str, sep: &str) -> String {
@@ -2269,22 +2446,37 @@ fn trim_record(record: &str, args: &TrimArgs) -> String {
     }
 }
 
-fn compile_squeeze_regex(args: &SqueezeArgs) -> Result<Option<Regex>> {
-    args.char
-        .as_ref()
-        .map(|ch| {
-            let pattern = regex::escape(ch);
-            Regex::new(&format!("(?:{pattern}){{2,}}"))
-                .map_err(|err| PrismError::usage(format!("invalid squeeze pattern: {err}")))
-        })
-        .transpose()
+fn validate_squeeze_args(args: &SqueezeArgs) -> Result<()> {
+    if let Some(ch) = &args.char {
+        if ch.is_empty() {
+            return Err(PrismError::usage("--char cannot be empty"));
+        }
+    }
+    Ok(())
 }
 
-fn squeeze_record(record: &str, args: &SqueezeArgs, repeated_char: Option<&Regex>) -> String {
-    if let (Some(ch), Some(regex)) = (&args.char, repeated_char) {
-        return regex.replace_all(record, ch.as_str()).to_string();
+fn squeeze_record(record: &str, args: &SqueezeArgs) -> String {
+    if let Some(needle) = &args.char {
+        if needle.is_empty() {
+            return record.to_string();
+        }
+        let mut out = String::with_capacity(record.len());
+        let mut idx = 0;
+        while idx < record.len() {
+            if record[idx..].starts_with(needle.as_str()) {
+                out.push_str(needle);
+                while record[idx..].starts_with(needle.as_str()) {
+                    idx += needle.len();
+                }
+            } else {
+                let ch = record[idx..].chars().next().unwrap();
+                out.push(ch);
+                idx += ch.len_utf8();
+            }
+        }
+        return out;
     }
-    let mut out = String::new();
+    let mut out = String::with_capacity(record.len());
     let mut in_space = false;
     for ch in record.chars() {
         let is_space = if args.ascii {
@@ -2306,6 +2498,35 @@ fn squeeze_record(record: &str, args: &SqueezeArgs, repeated_char: Option<&Regex
 }
 
 fn wrap_text(value: &str, width: usize, hanging: usize, mode: WidthMode) -> String {
+    let mut paragraphs: Vec<String> = Vec::new();
+    let mut current_para: Vec<&str> = Vec::new();
+    for line in value.lines() {
+        if line.trim().is_empty() {
+            if !current_para.is_empty() {
+                paragraphs.push(wrap_paragraph(
+                    &current_para.join(" "),
+                    width,
+                    hanging,
+                    mode,
+                ));
+                current_para.clear();
+            }
+        } else {
+            current_para.push(line);
+        }
+    }
+    if !current_para.is_empty() {
+        paragraphs.push(wrap_paragraph(
+            &current_para.join(" "),
+            width,
+            hanging,
+            mode,
+        ));
+    }
+    paragraphs.join("\n\n")
+}
+
+fn wrap_paragraph(value: &str, width: usize, hanging: usize, mode: WidthMode) -> String {
     let mut lines = Vec::new();
     let mut current = String::new();
     let hanging_pad = " ".repeat(hanging);
@@ -2564,12 +2785,15 @@ fn compile_field_delimiter_regex(args: &FieldArgs) -> Result<Option<Regex>> {
 }
 
 /// Literal delimiters accept the same `\t`, `\n`, `\0` escapes as `--osep`; regexes handle their own.
-fn decode_field_delimiter(args: &FieldArgs) -> FieldArgs {
+fn decode_field_delimiter(args: &FieldArgs) -> Result<FieldArgs> {
     let mut args = args.clone();
     if !args.regex {
         args.delimiter = args.delimiter.as_deref().map(decode_escapes);
+        if args.delimiter.as_deref() == Some("") {
+            return Err(PrismError::usage("--delimiter cannot be empty"));
+        }
     }
-    args
+    Ok(args)
 }
 
 fn split_fields<'a>(
@@ -2599,16 +2823,34 @@ fn parse_field_spec(spec: &str) -> Result<Vec<FieldSelection>> {
                 let start = if start.is_empty() {
                     None
                 } else {
-                    Some(parse_field_index(start)?)
+                    let parsed = parse_field_index(start)?;
+                    if parsed == 0 {
+                        return Err(PrismError::usage(
+                            "fields are 1-based; did you mean -1 for last?",
+                        ));
+                    }
+                    Some(parsed)
                 };
                 let end = if end.is_empty() {
                     None
                 } else {
-                    Some(parse_field_index(end)?)
+                    let parsed = parse_field_index(end)?;
+                    if parsed == 0 {
+                        return Err(PrismError::usage(
+                            "fields are 1-based; did you mean -1 for last?",
+                        ));
+                    }
+                    Some(parsed)
                 };
                 Ok(FieldSelection::Range(start, end))
             } else {
-                Ok(FieldSelection::Index(parse_field_index(part)?))
+                let parsed = parse_field_index(part)?;
+                if parsed == 0 {
+                    return Err(PrismError::usage(
+                        "fields are 1-based; did you mean -1 for last?",
+                    ));
+                }
+                Ok(FieldSelection::Index(parsed))
             }
         })
         .collect()
@@ -2795,31 +3037,32 @@ fn lines_records(
     global: &Global,
 ) -> Result<Vec<String>> {
     if args.uniq {
-        let mut out = Vec::new();
-        let mut prev: Option<String> = None;
-        for record in records {
-            if prev.as_deref() != Some(record.as_str()) {
-                prev = Some(record.clone());
-                out.push(record);
-            }
-        }
-        records = out;
+        records.dedup();
     }
     if args.uniq_global {
         let mut seen = HashSet::new();
-        records.retain(|record| seen.insert(record.clone()));
+        records.retain(|record| {
+            if seen.contains(record.as_str()) {
+                false
+            } else {
+                seen.insert(record.clone());
+                true
+            }
+        });
     }
     if args.sort {
         if args.numeric {
             let mut keyed: Vec<(f64, String)> = records
                 .into_iter()
-                .map(|record| (record.trim().parse::<f64>().unwrap_or(0.0), record))
+                .map(|record| {
+                    let key = match record.trim().parse::<f64>() {
+                        Ok(value) if !value.is_nan() => value,
+                        _ => 0.0,
+                    };
+                    (key, record)
+                })
                 .collect();
-            keyed.sort_by(|(a_num, _), (b_num, _)| {
-                a_num
-                    .partial_cmp(b_num)
-                    .unwrap_or(std::cmp::Ordering::Equal)
-            });
+            keyed.sort_by(|(a_num, _), (b_num, _)| a_num.total_cmp(b_num));
             records = keyed.into_iter().map(|(_, record)| record).collect();
         } else {
             records.sort();
@@ -2949,7 +3192,11 @@ fn decode_value(bytes: &[u8], codec: &str) -> Result<Vec<u8>> {
         }
         "ascii85" | "base85" => ascii85_decode(value.trim()),
         "rot13" => Ok(rot13(&value).into_bytes()),
-        "punycode" => Ok(idna::domain_to_unicode(&value).0.into_bytes()),
+        "punycode" => {
+            let (decoded, res) = idna::domain_to_unicode(&value);
+            res.map_err(|err| PrismError::runtime(format!("punycode decode failed: {err}")))?;
+            Ok(decoded.into_bytes())
+        }
         "json" => serde_json::from_str::<String>(&value)
             .map(|decoded| decoded.into_bytes())
             .map_err(|err| PrismError::runtime(format!("json decode failed: {err}"))),
@@ -3029,25 +3276,53 @@ fn ascii85_encode(bytes: &[u8]) -> String {
 }
 
 fn ascii85_decode(value: &str) -> Result<Vec<u8>> {
+    let body = value
+        .strip_prefix("<~")
+        .and_then(|rest| rest.strip_suffix("~>"))
+        .unwrap_or(value);
     let mut out = Vec::new();
-    for chunk in value.as_bytes().chunks(5) {
-        if chunk.len() == 1 {
+    let mut group: Vec<u8> = Vec::with_capacity(5);
+    for byte in body.bytes() {
+        if byte.is_ascii_whitespace() {
+            continue;
+        }
+        if byte == b'z' {
+            if !group.is_empty() {
+                return Err(PrismError::runtime(
+                    "invalid ascii85 'z' inside partial group",
+                ));
+            }
+            out.extend_from_slice(&[0_u8; 4]);
+            continue;
+        }
+        if !(33..=117).contains(&byte) {
+            return Err(PrismError::runtime("invalid ascii85 digit"));
+        }
+        group.push(byte);
+        if group.len() == 5 {
+            decode_ascii85_group(&group, &mut out)?;
+            group.clear();
+        }
+    }
+    if !group.is_empty() {
+        if group.len() == 1 {
             return Err(PrismError::runtime("truncated ascii85 group"));
         }
-        let mut digits = [b'u'; 5];
-        digits[..chunk.len()].copy_from_slice(chunk);
-        let mut acc = 0_u64;
-        for digit in digits {
-            if !(33..=117).contains(&digit) {
-                return Err(PrismError::runtime("invalid ascii85 digit"));
-            }
-            acc = acc * 85 + u64::from(digit - 33);
-        }
-        let acc =
-            u32::try_from(acc).map_err(|_| PrismError::runtime("ascii85 group out of range"))?;
-        out.extend_from_slice(&acc.to_be_bytes()[..chunk.len() - 1]);
+        decode_ascii85_group(&group, &mut out)?;
     }
     Ok(out)
+}
+
+fn decode_ascii85_group(chunk: &[u8], out: &mut Vec<u8>) -> Result<()> {
+    let mut digits = [b'u'; 5];
+    digits[..chunk.len()].copy_from_slice(chunk);
+    let mut acc = 0_u64;
+    for digit in digits {
+        acc = acc * 85 + u64::from(digit - 33);
+    }
+    let acc = u32::try_from(acc).map_err(|_| PrismError::runtime("ascii85 group out of range"))?;
+    out.extend_from_slice(&acc.to_be_bytes()[..chunk.len() - 1]);
+    Ok(())
 }
 
 fn rot13(value: &str) -> String {
@@ -3077,7 +3352,8 @@ fn csv_quote(value: &str) -> String {
 }
 
 fn csv_unquote(value: &str) -> String {
-    let trimmed = value.trim();
+    let trimmed = value.strip_suffix('\n').unwrap_or(value);
+    let trimmed = trimmed.strip_suffix('\r').unwrap_or(trimmed);
     if trimmed.starts_with('"') && trimmed.ends_with('"') && trimmed.len() >= 2 {
         trimmed[1..trimmed.len() - 1].replace("\"\"", "\"")
     } else {
@@ -3086,6 +3362,11 @@ fn csv_unquote(value: &str) -> String {
 }
 
 fn command_hash(args: &HashArgs, global: &Global, input: Option<Data>) -> Result<Data> {
+    if args.raw && args.per_line {
+        return Err(PrismError::usage(
+            "--raw and --per-line are mutually exclusive",
+        ));
+    }
     if args.raw {
         let bytes = input_bytes(global, input, args.value.as_deref())?;
         return Ok(Data::Bytes(hash_bytes(
@@ -3195,6 +3476,13 @@ fn render_template(input: &str, args: &TplArgs, global: &Global) -> Result<Strin
     if !args.recursive {
         return template.expand(input);
     }
+    if args.max_depth == 0 {
+        return if input.contains("${") {
+            Err(PrismError::recursion("template recursion depth exceeded"))
+        } else {
+            Ok(input.to_string())
+        };
+    }
     let mut current = input.to_string();
     let mut seen = HashSet::new();
     for depth in 0..args.max_depth {
@@ -3207,6 +3495,12 @@ fn render_template(input: &str, args: &TplArgs, global: &Global) -> Result<Strin
                 return Err(PrismError::recursion("template recursion cycle detected"));
             }
             return Ok(next);
+        }
+        if !next.contains("${") {
+            return Ok(next);
+        }
+        if seen.contains(&next) {
+            return Err(PrismError::recursion("template recursion cycle detected"));
         }
         current = next;
         if depth + 1 == args.max_depth {
@@ -3244,8 +3538,19 @@ fn read_dotenv(path: Option<&Path>) -> Result<HashMap<String, String>> {
         if trimmed.is_empty() || trimmed.starts_with('#') {
             continue;
         }
+        let trimmed = trimmed
+            .strip_prefix("export")
+            .filter(|rest| rest.starts_with(char::is_whitespace))
+            .map(str::trim_start)
+            .unwrap_or(trimmed);
         if let Some((key, value)) = trimmed.split_once('=') {
-            vars.insert(key.trim().to_string(), value.trim_matches('"').to_string());
+            let value = value.trim();
+            let unquoted = value
+                .strip_prefix('"')
+                .and_then(|s| s.strip_suffix('"'))
+                .or_else(|| value.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')))
+                .unwrap_or(value);
+            vars.insert(key.trim().to_string(), unquoted.to_string());
         }
     }
     Ok(vars)
@@ -3401,12 +3706,19 @@ impl Template<'_> {
 /// Splits `KEY:-operand` style expressions at the first operator.
 fn split_template_expr(expr: &str) -> (&str, Option<(&str, &str)>) {
     match expr.find(':') {
-        Some(idx) if expr.len() > idx + 1 && expr.is_char_boundary(idx + 2) => {
+        Some(idx) => {
             let (key, rest) = expr.split_at(idx);
-            let (op, operand) = rest.split_at(2);
-            (key, Some((op, operand)))
+            let after_colon = &rest[1..];
+            match after_colon.chars().next() {
+                Some(ch) => {
+                    let op_len = 1 + ch.len_utf8();
+                    let (op, operand) = rest.split_at(op_len);
+                    (key, Some((op, operand)))
+                }
+                None => (key, Some((":", ""))),
+            }
         }
-        _ => (expr, None),
+        None => (expr, None),
     }
 }
 
@@ -3415,21 +3727,81 @@ fn quote_value(value: &str, kind: QuoteKind) -> Result<String> {
         QuoteKind::Shell => Ok(quote_shell(value)),
         QuoteKind::Json => serde_json::to_string(value)
             .map_err(|err| PrismError::runtime(format!("json quote failed: {err}"))),
-        QuoteKind::C => serde_json::to_string(value)
-            .map_err(|err| PrismError::runtime(format!("c quote failed: {err}"))),
+        QuoteKind::C => Ok(quote_c(value)),
         QuoteKind::Regex => Ok(regex::escape(value)),
         QuoteKind::Sql => Ok(format!("'{}'", value.replace('\'', "''"))),
     }
 }
 
-fn execute_chain(chain: &str, global: &Global, input: Option<Data>) -> Result<Data> {
-    let stages = parse_chain_stages(chain, global)?;
+fn quote_c(value: &str) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::with_capacity(value.len() + 2);
+    out.push('"');
+    for ch in value.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\0' => out.push_str("\\0"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            '\x07' => out.push_str("\\a"),
+            '\x08' => out.push_str("\\b"),
+            '\x0b' => out.push_str("\\v"),
+            '\x0c' => out.push_str("\\f"),
+            c if (c as u32) < 0x20 || c == '\x7f' => {
+                let _ = write!(out, "\\x{:02x}", c as u32);
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+fn execute_chain(
+    chain: &str,
+    global: &Global,
+    input: Option<Data>,
+    extra_first_stage_args: &[String],
+    alias_stack: &mut Vec<String>,
+    chain_depth: usize,
+) -> Result<Data> {
+    if chain_depth >= MAX_CHAIN_DEPTH {
+        return Err(PrismError::recursion("chain recursion depth exceeded"));
+    }
+    let stages = parse_chain_stages(chain, global, extra_first_stage_args)?;
     if let Some(data) = execute_fused_record_chain(&stages, global, input.clone())? {
         return Ok(data);
     }
     let mut data = input;
+    let mut had_error = false;
     for stage in stages {
-        data = Some(execute_command(&stage.command, &stage.global, data, true)?);
+        match execute_command(
+            &stage.command,
+            &stage.global,
+            data,
+            true,
+            alias_stack,
+            chain_depth + 1,
+        ) {
+            Ok(next) => data = Some(next),
+            Err(mut err) if stage.global.keep_going && err.partial_records.is_some() => {
+                had_error = true;
+                data = err.partial_records.take().map(Data::Records);
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    if had_error {
+        let partial_records = match data {
+            Some(Data::Records(records)) => Some(records),
+            _ => None,
+        };
+        return Err(PrismError {
+            partial_records,
+            ..PrismError::runtime("one or more records failed")
+        });
     }
     data.ok_or_else(|| PrismError::usage("empty chain"))
 }
@@ -3440,7 +3812,11 @@ struct ParsedStage {
     global: Global,
 }
 
-fn parse_chain_stages(chain: &str, global: &Global) -> Result<Vec<ParsedStage>> {
+fn parse_chain_stages(
+    chain: &str,
+    global: &Global,
+    extra_first_stage_args: &[String],
+) -> Result<Vec<ParsedStage>> {
     let stages = split_chain(chain)?;
     let mut parsed = Vec::with_capacity(stages.len());
     for (idx, stage) in stages.iter().enumerate() {
@@ -3451,6 +3827,9 @@ fn parse_chain_stages(chain: &str, global: &Global) -> Result<Vec<ParsedStage>> 
         }
         let mut argv = vec!["prism".to_string()];
         argv.extend(words);
+        if idx == 0 && !extra_first_stage_args.is_empty() {
+            argv.extend(extra_first_stage_args.iter().cloned());
+        }
         let cli = Cli::try_parse_from(argv).map_err(|err| PrismError::usage(err.to_string()))?;
         let stage_global = merge_stage_global(global, &cli.global);
         if idx > 0 && is_generator_command(&cli.command) {
@@ -3529,6 +3908,7 @@ fn split_chain(chain: &str) -> Result<Vec<String>> {
     let mut single = false;
     let mut double = false;
     let mut escape = false;
+    let mut saw_pipe = false;
     for ch in chain.chars() {
         if escape {
             current.push(ch);
@@ -3536,7 +3916,7 @@ fn split_chain(chain: &str) -> Result<Vec<String>> {
             continue;
         }
         match ch {
-            '\\' if double => {
+            '\\' if !single => {
                 current.push(ch);
                 escape = true;
             }
@@ -3551,14 +3931,18 @@ fn split_chain(chain: &str) -> Result<Vec<String>> {
             '|' if !single && !double => {
                 stages.push(current.trim().to_string());
                 current.clear();
+                saw_pipe = true;
             }
             _ => current.push(ch),
         }
     }
+    if escape {
+        return Err(PrismError::usage("unterminated escape in chain"));
+    }
     if single || double {
         return Err(PrismError::usage("unterminated quote in chain"));
     }
-    if !current.trim().is_empty() {
+    if !current.trim().is_empty() || saw_pipe {
         stages.push(current.trim().to_string());
     }
     Ok(stages)
@@ -3571,30 +3955,50 @@ fn is_generator_command(command: &Command) -> bool {
     ) || matches!(command, Command::Pad(args) if args.value.is_some())
 }
 
-fn execute_alias(args: &RunArgs, global: &Global, input: Option<Data>) -> Result<Data> {
+fn execute_alias(
+    args: &RunArgs,
+    global: &Global,
+    input: Option<Data>,
+    alias_stack: &mut Vec<String>,
+    chain_depth: usize,
+) -> Result<Data> {
+    if alias_stack.iter().any(|active| active == &args.alias) {
+        return Err(PrismError::recursion(format!(
+            "alias recursion cycle detected: {}",
+            args.alias
+        )));
+    }
     let config = load_config()?;
     let chain = config
         .alias
         .entries
         .get(&args.alias)
         .ok_or_else(|| PrismError::runtime(format!("alias not found: {}", args.alias)))?;
-    let chain = inject_alias_args(chain, &args.args)?;
-    execute_chain(&chain, global, input)
+    alias_stack.push(args.alias.clone());
+    let result = execute_chain(chain, global, input, &args.args, alias_stack, chain_depth);
+    alias_stack.pop();
+    result
 }
 
-fn inject_alias_args(chain: &str, args: &[String]) -> Result<String> {
-    if args.is_empty() {
-        return Ok(chain.to_string());
+fn with_config_lock<F, T>(f: F) -> Result<T>
+where
+    F: FnOnce() -> Result<T>,
+{
+    let path = config_path()?;
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
     }
-    let mut stages = split_chain(chain)?;
-    let first = stages
-        .first_mut()
-        .ok_or_else(|| PrismError::usage("alias chain is empty"))?;
-    for arg in args {
-        first.push(' ');
-        first.push_str(&quote_shell(arg));
-    }
-    Ok(stages.join(" | "))
+    let lock_path = path.with_file_name(".config.toml.lock");
+    let lock_file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&lock_path)?;
+    lock_file.lock()?;
+    let result = f();
+    let _ = lock_file.unlock();
+    result
 }
 
 fn command_alias(command: &AliasCommand) -> Result<String> {
@@ -3625,17 +4029,19 @@ fn command_alias(command: &AliasCommand) -> Result<String> {
                     "'options' is reserved for [alias.options]; pick another alias name",
                 ));
             }
-            let mut config = load_config()?;
-            config.alias.entries.insert(name.clone(), chain.clone());
-            save_config(&config)?;
-            Ok(name.clone())
+            with_config_lock(|| {
+                let mut config = load_config()?;
+                config.alias.entries.insert(name.clone(), chain.clone());
+                save_config(&config)?;
+                Ok(name.clone())
+            })
         }
-        AliasCommand::Rm { name } => {
+        AliasCommand::Rm { name } => with_config_lock(|| {
             let mut config = load_config()?;
             config.alias.entries.remove(name);
             save_config(&config)?;
             Ok(name.clone())
-        }
+        }),
     }
 }
 
@@ -3670,10 +4076,27 @@ fn save_config(config: &Config) -> Result<()> {
 }
 
 fn decode_escapes(value: &str) -> String {
-    value
-        .replace("\\t", "\t")
-        .replace("\\n", "\n")
-        .replace("\\0", "\0")
+    let mut out = String::with_capacity(value.len());
+    let mut chars = value.chars();
+    while let Some(ch) = chars.next() {
+        if ch == '\\' {
+            match chars.next() {
+                Some('t') => out.push('\t'),
+                Some('n') => out.push('\n'),
+                Some('r') => out.push('\r'),
+                Some('0') => out.push('\0'),
+                Some('\\') => out.push('\\'),
+                Some(other) => {
+                    out.push('\\');
+                    out.push(other);
+                }
+                None => out.push('\\'),
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    out
 }
 
 #[cfg(test)]

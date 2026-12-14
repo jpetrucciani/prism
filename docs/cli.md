@@ -4,23 +4,23 @@ This is the user-facing reference for the v1 command surface. `SPEC.md` remains 
 
 ## Global flags
 
-| Flag                | Meaning                                                                            |
-| ------------------- | ---------------------------------------------------------------------------------- |
-| `-i, --in <FILE>`   | Read input from file instead of stdin. `-` means stdin.                            |
-| `-o, --out <FILE>`  | Write output to file instead of stdout.                                            |
-| `--append`          | Append to `--out` instead of atomic replacement.                                   |
-| `--mkdir`           | Create missing parent directories for `--out`.                                     |
-| `--file-mode <OCTAL>` | Set output file mode.                                                            |
-| `-n, --count <N>`   | Emit N records for generators. In chains, applies only to a first-stage generator. |
-| `-s, --seed <SEED>` | Make randomness deterministic.                                                     |
-| `-0, --null`        | Use NUL as input and output record separator.                                      |
-| `--no-newline`      | Omit the final trailing record separator.                                          |
-| `--no-defaults`     | Ignore the config `[defaults]` table for this invocation.                          |
-| `--json`            | Render each output record as a JSON string literal.                                |
-| `--keep-going`      | Continue per-record work after recoverable record errors.                          |
-| `-q, --quiet`       | Suppress non-fatal diagnostics.                                                    |
-| `-h, --help`        | Print help.                                                                        |
-| `-V, --version`     | Print the conventional one-line Cargo package version.                             |
+| Flag                  | Meaning                                                                            |
+| --------------------- | ---------------------------------------------------------------------------------- |
+| `-i, --in <FILE>`     | Read input from file instead of stdin. `-` means stdin.                            |
+| `-o, --out <FILE>`    | Write output to file instead of stdout.                                            |
+| `--append`            | Append to `--out` instead of atomic replacement.                                   |
+| `--mkdir`             | Create missing parent directories for `--out`.                                     |
+| `--file-mode <OCTAL>` | Set output file mode.                                                              |
+| `-n, --count <N>`     | Emit N records for generators. In chains, applies only to a first-stage generator. |
+| `-s, --seed <SEED>`   | Make randomness deterministic.                                                     |
+| `-0, --null`          | Use NUL as input and output record separator.                                      |
+| `--no-newline`        | Omit the final trailing record separator.                                          |
+| `--no-defaults`       | Ignore the config `[defaults]` table for this invocation.                          |
+| `--json`              | Render each output record as a JSON string literal.                                |
+| `--keep-going`        | Continue per-record work after recoverable record errors.                          |
+| `-q, --quiet`         | Suppress non-fatal diagnostics.                                                    |
+| `-h, --help`          | Print help.                                                                        |
+| `-V, --version`       | Print the conventional one-line Cargo package version.                             |
 
 ## Version and environment
 

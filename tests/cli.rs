@@ -16,6 +16,9 @@ where
 {
     let mut child = Command::new(bin())
         .args(args)
+        .env("XDG_CONFIG_HOME", "/nonexistent-prism-test-config")
+        .env_remove("PRISM_TZ")
+        .env_remove("TZ")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -1359,4 +1362,352 @@ fn record_transforms_stream_before_stdin_closes() {
     drop(stdin);
     child.wait().expect("wait prism");
     assert_eq!(line.expect("first record before EOF"), "A\n");
+}
+
+#[test]
+fn chain_keep_going_runs_downstream_stages_and_preserves_atomic_out() {
+    let (code, stdout, stderr) = run(
+        [
+            "--keep-going",
+            "do",
+            "enc base64 -d --per-line | case upper",
+        ],
+        b"YQ==\n!\nYg==\n",
+    );
+    assert_eq!(code, 1);
+    assert_eq!(stdout, b"A\nB\n");
+    assert!(String::from_utf8_lossy(&stderr).contains("record 2"));
+
+    let dir = temp_dir("chain-keep-going-atomic");
+    let target = dir.join("out.txt");
+    fs::write(&target, b"original\n").expect("seed");
+    let (code, stdout, _stderr) = run(
+        [
+            "--keep-going",
+            "-o",
+            target.to_str().expect("path"),
+            "do",
+            "enc base64 -d --per-line | case upper",
+        ],
+        b"YQ==\n!\nYg==\n",
+    );
+    assert_eq!(code, 1);
+    assert!(stdout.is_empty());
+    assert_eq!(fs::read(&target).expect("read"), b"original\n");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn alias_args_do_not_inject_stages_and_cycles_error_cleanly() {
+    let config_home = write_config(
+        "alias-security",
+        "[alias]\nid = \"trim\"\nloop_a = \"run loop_b\"\nloop_b = \"run loop_a\"\nself_loop = \"x self_loop\"\n[alias.options]\nexpand_bare = true\n",
+    );
+    let envs = [("XDG_CONFIG_HOME", &config_home)];
+
+    // Single quotes + pipe inside positional argument stay inside stage 0.
+    let (code, stdout, stderr) = run_with_env(["run", "id", "  a'|case upper  "], b"", &envs);
+    assert_eq!(code, 0, "stderr: {}", String::from_utf8_lossy(&stderr));
+    assert_eq!(stdout, b"a'|case upper\n");
+
+    // Leading global flags still work with bare alias dispatch.
+    let (code, stdout, stderr) = run_with_env(["--json", "id", "  hi  "], b"", &envs);
+    assert_eq!(code, 0, "stderr: {}", String::from_utf8_lossy(&stderr));
+    assert_eq!(stdout, b"\"hi\"\n");
+
+    // Mutual and direct alias recursion fail cleanly with exit code 4 instead of overflowing stack.
+    let (code, _stdout, stderr) = run_with_env(["run", "loop_a"], b"x\n", &envs);
+    assert_eq!(code, 4);
+    assert!(String::from_utf8_lossy(&stderr).contains("cycle"));
+
+    let (code, _stdout, stderr) = run_with_env(["run", "self_loop"], b"x\n", &envs);
+    assert_eq!(code, 4);
+    assert!(String::from_utf8_lossy(&stderr).contains("cycle"));
+
+    // Trailing pipe in chain is rejected as empty stage; escaped pipe stays inside stage.
+    let (code, _stdout, stderr) = run(["do", "trim |"], b"a\n");
+    assert_eq!(code, 2);
+    assert!(String::from_utf8_lossy(&stderr).contains("empty chain stage"));
+
+    let (code, stdout, stderr) = run(["do", r"replace \| /"], b"a|b\n");
+    assert_eq!(code, 0, "stderr: {}", String::from_utf8_lossy(&stderr));
+    assert_eq!(stdout, b"a/b\n");
+}
+
+#[test]
+fn concurrent_alias_adds_do_not_lose_updates() {
+    let dir = temp_dir("alias-concurrent");
+    let config_home = dir.join("config");
+    let mut handles = Vec::new();
+    for i in 0..8 {
+        let home = config_home.clone();
+        handles.push(std::thread::spawn(move || {
+            let name = format!("a{i}");
+            let (code, _stdout, stderr) = run_with_env(
+                ["alias", "add", &name, "trim"],
+                b"",
+                &[("XDG_CONFIG_HOME", &home)],
+            );
+            assert_eq!(code, 0, "stderr: {}", String::from_utf8_lossy(&stderr));
+        }));
+    }
+    for handle in handles {
+        handle.join().expect("join thread");
+    }
+    let (code, stdout, stderr) =
+        run_with_env(["alias", "list"], b"", &[("XDG_CONFIG_HOME", &config_home)]);
+    assert_eq!(code, 0, "stderr: {}", String::from_utf8_lossy(&stderr));
+    let listed: Vec<&str> = std::str::from_utf8(&stdout).unwrap().lines().collect();
+    assert_eq!(listed.len(), 8, "lost alias updates: {listed:?}");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn dt_preserves_iana_dst_offset_and_accepts_negative_offsets_without_double_dash() {
+    // Jan EST (-05:00) + 3mo -> Apr EDT (-04:00)
+    let (code, stdout, stderr) = run(
+        [
+            "dt",
+            "--tz",
+            "America/New_York",
+            "--at",
+            "2025-01-15T12:00:00",
+            "+3mo",
+        ],
+        b"",
+    );
+    assert_eq!(code, 0, "stderr: {}", String::from_utf8_lossy(&stderr));
+    assert_eq!(stdout, b"2025-04-15T12:00:00-04:00\n");
+
+    // Crossing spring-forward with +1d updates offset to EDT (-04:00)
+    let (code, stdout, stderr) = run(
+        [
+            "dt",
+            "--tz",
+            "America/New_York",
+            "--at",
+            "2025-03-08T12:00:00",
+            "+1d",
+            "--fmt",
+            "%z",
+        ],
+        b"",
+    );
+    assert_eq!(code, 0, "stderr: {}", String::from_utf8_lossy(&stderr));
+    assert_eq!(stdout, b"-0400\n");
+
+    // Negative offset directly without `--`
+    let (code, stdout, stderr) = run(
+        ["dt", "--utc", "--at", "2025-01-02", "-1d", "--fmt", "%F"],
+        b"",
+    );
+    assert_eq!(code, 0, "stderr: {}", String::from_utf8_lossy(&stderr));
+    assert_eq!(stdout, b"2025-01-01\n");
+
+    // Bare sign is rejected
+    let (code, _stdout, _stderr) = run(["dt", "--utc", "+"], b"");
+    assert_eq!(code, 2);
+}
+
+#[test]
+fn negative_positionals_work_without_double_dash() {
+    let (code, stdout, stderr) = run(["field", "-1"], b"a b c\n");
+    assert_eq!(code, 0, "stderr: {}", String::from_utf8_lossy(&stderr));
+    assert_eq!(stdout, b"c\n");
+
+    let (code, stdout, stderr) = run(["slice", "-3.."], b"hello\n");
+    assert_eq!(code, 0, "stderr: {}", String::from_utf8_lossy(&stderr));
+    assert_eq!(stdout, b"llo\n");
+
+    let (code, stdout, stderr) = run(["seq", "-2..1"], b"");
+    assert_eq!(code, 0, "stderr: {}", String::from_utf8_lossy(&stderr));
+    assert_eq!(stdout, b"-2\n-1\n0\n1\n");
+}
+
+#[test]
+fn lines_numeric_sort_handles_nan_deterministically() {
+    let input = "2\nNaN\n1\n3\nNaN\n0\n-5\n10\n";
+    let (code, stdout, stderr) = run(["lines", "--sort", "--numeric"], input.as_bytes());
+    assert_eq!(code, 0, "stderr: {}", String::from_utf8_lossy(&stderr));
+    let lines: Vec<&str> = std::str::from_utf8(&stdout).unwrap().lines().collect();
+    assert_eq!(lines[0], "-5");
+    assert_eq!(lines[lines.len() - 1], "10");
+    assert_eq!(lines[lines.len() - 2], "3");
+    assert_eq!(lines[lines.len() - 3], "2");
+    assert_eq!(lines[lines.len() - 4], "1");
+}
+
+#[test]
+fn squeeze_seq_slug_wrap_field_rand_hash_edge_case_regressions() {
+    // squeeze --char must not expand regex $ captures and rejects empty --char
+    let (code, stdout, stderr) = run(["squeeze", "--char", "$1"], b"$1$1x\n");
+    assert_eq!(code, 0, "stderr: {}", String::from_utf8_lossy(&stderr));
+    assert_eq!(stdout, b"$1x\n");
+    let (code, _stdout, _stderr) = run(["squeeze", "--char", ""], b"abc\n");
+    assert_eq!(code, 2);
+
+    // seq: literal % before %03d, empty alpha endpoint, and alpha overflow
+    let (code, stdout, stderr) = run(["seq", "1..2", "--fmt", "100% done %03d"], b"");
+    assert_eq!(code, 0, "stderr: {}", String::from_utf8_lossy(&stderr));
+    assert_eq!(stdout, b"100% done 001\n100% done 002\n");
+    let (code, _stdout, _stderr) = run(["seq", "..c"], b"");
+    assert_eq!(code, 2);
+    let (code, _stdout, stderr) = run(["seq", "aaaaaaaaaaaaaa..zzzzzzzzzzzzzz"], b"");
+    assert_eq!(code, 2);
+    assert!(!String::from_utf8_lossy(&stderr).contains("panicked"));
+
+    // slug: --max 0, multi-char sep respecting --max, and ASCII/general parity
+    let (code, stdout, stderr) = run(["slug", "--max", "0", "hello"], b"");
+    assert_eq!(code, 0, "stderr: {}", String::from_utf8_lossy(&stderr));
+    assert_eq!(stdout, b"\n");
+    let (code, stdout, stderr) = run(["slug", "--sep", "__", "--max", "5", "abc def"], b"");
+    assert_eq!(code, 0, "stderr: {}", String::from_utf8_lossy(&stderr));
+    assert_eq!(stdout, b"abc\n");
+    let (code, a, _) = run(["slug", "--sep", "a", "ab"], b"");
+    assert_eq!(code, 0);
+    let (code, b_out, _) = run(["slug", "--sep", "a", "--max", "10", "ab"], b"");
+    assert_eq!(code, 0);
+    assert_eq!(a, b"ab\n");
+    assert_eq!(a, b_out);
+
+    // wrap preserves paragraph boundaries
+    let (code, stdout, stderr) = run(["wrap", "--width", "20"], b"one two\n\nthree four\n");
+    assert_eq!(code, 0, "stderr: {}", String::from_utf8_lossy(&stderr));
+    assert_eq!(stdout, b"one two\n\nthree four\n");
+
+    // field rejects 0 in ranges and empty literal delimiter; decode_escapes handles \\t
+    let (code, _stdout, stderr) = run(["field", "0..2"], b"a b c\n");
+    assert_eq!(code, 2);
+    assert!(String::from_utf8_lossy(&stderr).contains("1-based"));
+    let (code, _stdout, _stderr) = run(["field", "1", "-d", ""], b"a b\n");
+    assert_eq!(code, 2);
+    let (code, stdout, stderr) = run(["field", "1,2", "--osep", r"\\t"], b"a b\n");
+    assert_eq!(code, 0, "stderr: {}", String::from_utf8_lossy(&stderr));
+    assert_eq!(stdout, b"a\\tb\n");
+
+    // rand rejects empty charset; hash rejects --raw --per-line
+    let (code, _stdout, _stderr) = run(["rand", "--charset", "", "--len", "4"], b"");
+    assert_eq!(code, 2);
+    let (code, _stdout, _stderr) = run(["hash", "sha256", "--raw", "--per-line"], b"a\nb\n");
+    assert_eq!(code, 2);
+}
+
+#[test]
+fn template_recursion_dotenv_quote_c_and_codec_regressions() {
+    // Recursive template off-by-one: max-depth 1 resolves 1-hop ${A}
+    let (code, stdout, stderr) = run(
+        [
+            "tpl",
+            "--recursive",
+            "--max-depth",
+            "1",
+            "--set",
+            "A=ok",
+            "${A}",
+        ],
+        b"",
+    );
+    assert_eq!(code, 0, "stderr: {}", String::from_utf8_lossy(&stderr));
+    assert_eq!(stdout, b"ok\n");
+
+    // 2-hop needs max-depth 2, fails at max-depth 1
+    let (code, _stdout, _stderr) = run(
+        [
+            "tpl",
+            "--recursive",
+            "--max-depth",
+            "1",
+            "--set",
+            "A=${B}",
+            "--set",
+            "B=ok",
+            "${A}",
+        ],
+        b"",
+    );
+    assert_eq!(code, 4);
+    let (code, stdout, stderr) = run(
+        [
+            "tpl",
+            "--recursive",
+            "--max-depth",
+            "2",
+            "--set",
+            "A=${B}",
+            "--set",
+            "B=ok",
+            "${A}",
+        ],
+        b"",
+    );
+    assert_eq!(code, 0, "stderr: {}", String::from_utf8_lossy(&stderr));
+    assert_eq!(stdout, b"ok\n");
+
+    // Malformed trailing colon operator is a usage error
+    let (code, _stdout, _stderr) = run(["tpl", "${VAR:}"], b"");
+    assert_eq!(code, 2);
+
+    // Dotenv handles export prefix, whitespace around =, and single quotes
+    let dir = temp_dir("dotenv-regress");
+    let env_file = dir.join(".env");
+    fs::write(&env_file, "export FOO = 'hello world'\nBAR = \"baz\"\n").expect("write env");
+    let (code, stdout, stderr) = run(
+        [
+            "tpl",
+            "--env-file",
+            env_file.to_str().expect("path"),
+            "${FOO}|${BAR}",
+        ],
+        b"",
+    );
+    assert_eq!(code, 0, "stderr: {}", String::from_utf8_lossy(&stderr));
+    assert_eq!(stdout, b"hello world|baz\n");
+    let _ = fs::remove_dir_all(&dir);
+
+    // quote c emits valid C escapes (\0, \x1b), not JSON \u0000
+    let (code, stdout, stderr) = run(["quote", "c"], b"a\0\x1bb");
+    assert_eq!(code, 0, "stderr: {}", String::from_utf8_lossy(&stderr));
+    assert_eq!(stdout, b"\"a\\0\\x1bb\"\n");
+
+    // csv-field preserves leading/trailing spaces
+    let (code, decoded, stderr) = run(["enc", "csv-field", "-d"], b"  hello  ");
+    assert_eq!(code, 0, "stderr: {}", String::from_utf8_lossy(&stderr));
+    assert_eq!(decoded, b"  hello  ");
+
+    // ascii85 decode supports <~...~>, whitespace, and 'z' zero blocks
+    let (code, decoded, stderr) = run(["enc", "ascii85", "-d"], b"<~ z ~> ");
+    assert_eq!(code, 0, "stderr: {}", String::from_utf8_lossy(&stderr));
+    assert_eq!(decoded, b"\0\0\0\0");
+
+    // punycode decode surfaces invalid IDNA errors
+    let (code, _stdout, _stderr) = run(["enc", "punycode", "-d"], b"xn--invalid---");
+    assert_eq!(code, 1);
+
+    // --file-mode works in --append mode and rejects invalid octal upfront
+    let (code, _stdout, _stderr) = run(["--file-mode", "999", "case", "upper", "hi"], b"");
+    assert_eq!(code, 2);
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = temp_dir("append-mode");
+        let target = dir.join("out.txt");
+        let (code, _stdout, stderr) = run(
+            [
+                "--append",
+                "--file-mode",
+                "0600",
+                "-o",
+                target.to_str().expect("path"),
+                "case",
+                "upper",
+                "hi",
+            ],
+            b"",
+        );
+        assert_eq!(code, 0, "stderr: {}", String::from_utf8_lossy(&stderr));
+        let mode = fs::metadata(&target).expect("meta").permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        let _ = fs::remove_dir_all(&dir);
+    }
 }
